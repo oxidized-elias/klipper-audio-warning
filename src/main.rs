@@ -3,19 +3,13 @@
 //! Polls Moonraker (Klipper's API server) and plays an audio file when
 //! Klipper enters a crashed state (shutdown / error / lost connection).
 //!
-//! Usage:
-//!   klipper-crash-alert [--url http://127.0.0.1:7125]
-//!                       [--audio ~/audio-crash.ini]
-//!                       [--interval 2]     poll interval, seconds
-//!                       [--grace 5]        polls a soft fault (disconnected /
-//!                                          Moonraker down) must persist before alerting
-//!                       [--repeat 0]       re-play every N seconds while still
-//!                                          crashed (0 = play once per crash)
+//! Configuration is loaded from `audio-crash.ini` and can be overridden
+//! by command-line arguments.
 
 use std::{
     env,
     fs::File,
-    io::BufReader,
+    io::{BufReader, Read},
     path::PathBuf,
     process, thread,
     time::{Duration, Instant},
@@ -33,13 +27,9 @@ struct Config {
 
 enum Health {
     Ready,
-    /// Klipper is booting / restarting: not healthy, but not a crash either.
     Starting,
     Fault {
         reason: String,
-        /// `true` for real firmware crashes (shutdown/error): alert right away.
-        /// `false` for "disconnected"/unreachable, which also happens briefly
-        /// during a normal RESTART, so we wait `grace` polls first.
         immediate: bool,
     },
 }
@@ -53,17 +43,79 @@ fn expand_tilde(p: &str) -> PathBuf {
     PathBuf::from(p)
 }
 
+/// Simple INI file parser for key-value pairs.
+fn load_ini(path: &PathBuf) -> Vec<(String, String)> {
+    let mut entries = Vec::new();
+    let Ok(mut file) = File::open(path) else {
+        return entries;
+    };
+    let mut content = String::new();
+    if file.read_to_string(&mut content).is_err() {
+        return entries;
+    }
+
+    for line in content.lines() {
+        let line = line.trim();
+        // Skip comments, empty lines, and section headers
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') || (line.starts_with('[') && line.ends_with(']')) {
+            continue;
+        }
+        if let Some((key, val)) = line.split_once('=') {
+            let key = key.trim().to_lowercase();
+            let val = val.trim().trim_matches('"').trim_matches('\'').to_string();
+            entries.push((key, val));
+        }
+    }
+    entries
+}
+
 fn parse_args() -> Config {
-    let mut cfg = Config {
-        url: env::var("MOONRAKER_URL").unwrap_or_else(|_| "http://127.0.0.1:7125".into()),
-        audio: expand_tilde(
-            &env::var("CRASH_AUDIO").unwrap_or_else(|_| "~/audio-crash.ini".into()),
-        ),
-        interval: Duration::from_secs(2),
-        grace: 5,
-        repeat: None,
+    let mut config_path = expand_tilde(
+        &env::var("CRASH_CONFIG").unwrap_or_else(|_| "~/audio-crash.ini".into()),
+    );
+
+    // First pass to check if --config is explicitly provided
+    let mut args_peek = env::args().skip(1);
+    while let Some(flag) = args_peek.next() {
+        if flag == "--config" {
+            if let Some(val) = args_peek.next() {
+                config_path = expand_tilde(&val);
+            }
+        }
+    }
+
+    // Load values from INI file if present
+    let ini_entries = load_ini(&config_path);
+    let get_ini = |key: &str| -> Option<String> {
+        ini_entries.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
     };
 
+    let mut cfg = Config {
+        url: get_ini("url")
+            .or_else(|| env::var("MOONRAKER_URL").ok())
+            .unwrap_or_else(|| "http://127.0.0.1:7125".into()),
+        audio: expand_tilde(
+            &get_ini("audio")
+                .or_else(|| env::var("CRASH_AUDIO").ok())
+                .unwrap_or_else(|| "~/alarm.mp3".into()),
+        ),
+        interval: Duration::from_secs(
+            get_ini("interval")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(2),
+        ),
+        grace: get_ini("grace")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(5),
+        repeat: {
+            let s: u64 = get_ini("repeat")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            (s > 0).then(|| Duration::from_secs(s))
+        },
+    };
+
+    // Second pass: CLI arguments override config file values
     let mut args = env::args().skip(1);
     while let Some(flag) = args.next() {
         let mut value = |name: &str| {
@@ -75,6 +127,7 @@ fn parse_args() -> Config {
         match flag.as_str() {
             "--url" => cfg.url = value("--url").trim_end_matches('/').to_string(),
             "--audio" => cfg.audio = expand_tilde(&value("--audio")),
+            "--config" => { let _ = value("--config"); }, // already handled
             "--interval" => cfg.interval = Duration::from_secs(value("--interval").parse().unwrap_or(2)),
             "--grace" => cfg.grace = value("--grace").parse().unwrap_or(5),
             "--repeat" => {
@@ -82,7 +135,7 @@ fn parse_args() -> Config {
                 cfg.repeat = (s > 0).then(|| Duration::from_secs(s));
             }
             "-h" | "--help" => {
-                println!("see header of src/main.rs for options");
+                println!("Usage: klipper-crash-alert [--config <path>] [--url <url>] [--audio <path>] [--interval <sec>] [--grace <polls>] [--repeat <sec>]");
                 process::exit(0);
             }
             other => {
@@ -104,7 +157,6 @@ fn get_json(url: &str) -> Result<Value, String> {
         .map_err(|e| e.to_string())
 }
 
-/// Best-effort: ask Klipper why it stopped (the red message in Mainsail).
 fn state_message(base: &str) -> Option<String> {
     let v = get_json(&format!("{base}/printer/info")).ok()?;
     v["result"]["state_message"].as_str().map(|s| s.trim().to_string())
@@ -134,7 +186,6 @@ fn probe(base: &str) -> Health {
                 immediate: true,
             }
         }
-        // "disconnected", "unknown", anything else
         other => Health::Fault {
             reason: format!(
                 "klippy_state={other}, klippy_connected={}",
@@ -145,7 +196,6 @@ fn probe(base: &str) -> Health {
     }
 }
 
-/// Plays the file on a separate thread so monitoring never blocks.
 fn play_alert(path: PathBuf) {
     thread::spawn(move || {
         let (_stream, handle) = match rodio::OutputStream::try_default() {
@@ -160,8 +210,6 @@ fn play_alert(path: PathBuf) {
             Ok(f) => f,
             Err(e) => return eprintln!("audio: cannot open {}: {e}", path.display()),
         };
-        // Decoder probes the actual content, so the file extension
-        // (even ".ini") doesn't matter as long as it's real audio inside.
         match rodio::Decoder::new(BufReader::new(file)) {
             Ok(src) => {
                 sink.append(src);
@@ -199,7 +247,6 @@ fn main() {
                 alerted = false;
             }
             Health::Starting => {
-                // Normal boot/restart in progress: reset the soft-fault counter.
                 bad_polls = 0;
             }
             Health::Fault { reason, immediate } => {
