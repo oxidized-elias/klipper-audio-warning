@@ -2,8 +2,6 @@
 
 `klipper-crash-alert` is a lightweight background daemon written in Rust that polls [Moonraker](https://github.com/Arksine/moonraker) (Klipper's API server) and plays an audio notification when your 3D printer enters a crashed or disconnected state (such as a firmware shutdown, error, thermal runaway, or lost connection).
 
----
-
 ## Features
 
 * **Smart Fault Detection:** 
